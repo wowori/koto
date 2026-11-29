@@ -10,6 +10,8 @@ use lofty::prelude::*;
 use lofty::probe::Probe;
 use walkdir::WalkDir;
 
+use crate::config::{app_cache_dir, app_config_dir, user_home_dir};
+
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "wav", "m4a", "aac", "mp4", "aiff", "aif", "caf", "mka",
 ];
@@ -102,7 +104,7 @@ pub fn default_music_dir() -> PathBuf {
         }
     }
 
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = user_home_dir() {
         let user_dirs = home.join(".config/user-dirs.dirs");
         if let Ok(content) = fs::read_to_string(&user_dirs) {
             for line in content.lines() {
@@ -133,23 +135,11 @@ pub fn default_music_dir() -> PathBuf {
 }
 
 pub fn playlists_dir() -> PathBuf {
-    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(cfg).join("koto/playlists");
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        return home.join(".config/koto/playlists");
-    }
-    PathBuf::from(".koto_playlists")
+    app_config_dir().join("playlists")
 }
 
 fn cache_file_path() -> PathBuf {
-    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(cache).join("koto/library.tsv");
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        return home.join(".cache/koto/library.tsv");
-    }
-    PathBuf::from(".koto_library_cache.tsv")
+    app_cache_dir().join("library.tsv")
 }
 
 fn file_signature(path: &Path) -> Option<(u64, u64)> {

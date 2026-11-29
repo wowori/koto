@@ -239,14 +239,45 @@ impl Default for Config {
     }
 }
 
-pub fn config_path() -> PathBuf {
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn app_config_dir() -> PathBuf {
     if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(cfg).join("koto/config.toml");
+        return PathBuf::from(cfg).join("koto");
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        return home.join(".config/koto/config.toml");
+    if cfg!(windows)
+        && let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(appdata).join("koto");
     }
-    PathBuf::from(".koto.toml")
+    if let Some(home) = user_home_dir() {
+        return home.join(".config/koto");
+    }
+    PathBuf::from(".koto")
+}
+
+pub(crate) fn app_cache_dir() -> PathBuf {
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cache).join("koto");
+    }
+    if cfg!(windows)
+        && let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(local).join("koto");
+    }
+    if let Some(home) = user_home_dir() {
+        return home.join(".cache/koto");
+    }
+    PathBuf::from(".koto_cache")
+}
+
+pub fn config_path() -> PathBuf {
+    app_config_dir().join("config.toml")
 }
 
 pub fn default_config_template() -> &'static str {
@@ -506,7 +537,7 @@ pub fn save_runtime_settings(path: &Path, settings: &RuntimeSettings) {
 
 fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(home) = user_home_dir()
     {
         return home.join(rest);
     }

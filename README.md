@@ -27,6 +27,10 @@ A fast, borderless terminal music player written in Rust. Designed for large loc
 
 ## Installation
 
+### Prebuilt binaries
+
+Download ready-to-run binaries for **Linux**, **Windows (`.exe`)**, and **macOS** from the [Releases](https://github.com/wowori/koto/releases/latest) page.
+
 ### Build from source
 
 Requires Rust (`cargo`) and ALSA development headers on Linux (`alsa-lib` / `libasound2-dev`).

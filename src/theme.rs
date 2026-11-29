@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use ratatui::style::Color;
 
+use crate::config::app_config_dir;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub name: String,
@@ -123,13 +125,7 @@ impl Theme {
 }
 
 pub fn themes_dir() -> PathBuf {
-    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(cfg).join("koto/themes");
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        return home.join(".config/koto/themes");
-    }
-    PathBuf::from(".koto_themes")
+    app_config_dir().join("themes")
 }
 
 pub fn available_themes() -> Vec<String> {
