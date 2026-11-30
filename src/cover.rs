@@ -42,6 +42,11 @@ impl CoverCache {
             .map(|img| img.thumbnail(128, 128));
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn image(&self) -> Option<&DynamicImage> {
+        self.image.as_ref()
+    }
+
     /// Returns borrowed `Line<'_>` slices referencing `self.cached_lines` with zero per-frame String clones.
     pub fn render_borrowed(
         &mut self,

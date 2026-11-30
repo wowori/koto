@@ -3,6 +3,7 @@ mod audio;
 mod config;
 mod cover;
 mod library;
+mod mpris;
 mod theme;
 mod ui;
 
@@ -15,6 +16,7 @@ use crate::app::App;
 use crate::audio::AudioEngine;
 use crate::config::{AutoplayMode, CoverMode, config_path, load_or_create_config, save_runtime_settings};
 use crate::library::load_library;
+use crate::mpris::MprisService;
 use crate::theme::{Theme, available_themes};
 
 fn print_help() {
@@ -129,9 +131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.start_autoplay();
     }
 
+    let mut mpris = MprisService::start(&app);
+
     let mut terminal = ratatui::init();
-    let res = run_loop(&mut terminal, &mut app);
+    let res = run_loop(&mut terminal, &mut app, &mut mpris);
     ratatui::restore();
+    drop(mpris);
 
     let save_theme = !cli_theme || app.theme.name != initial_theme_name;
     save_runtime_settings(&config_path(), &app.runtime_settings(save_theme));
@@ -141,22 +146,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
+    mpris: &mut MprisService,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut viz_bands = 20usize;
 
     while !app.should_quit {
+        mpris.poll_commands(app);
         if app.tick(viz_bands) {
             terminal.draw(|frame| {
                 viz_bands = ui::draw(frame, app);
             })?;
         }
+        mpris.sync(app);
 
         let poll_ms = if app.needs_fast_tick() {
             33
-        } else if app.is_playing() {
-            200
         } else {
-            250
+            100
         };
 
         if event::poll(Duration::from_millis(poll_ms))? {

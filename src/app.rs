@@ -514,8 +514,7 @@ impl App {
             return;
         }
         if self.config.keys.matches(Action::Shuffle, key) {
-            self.shuffle = !self.shuffle;
-            self.rebuild_play_order(self.context_pos);
+            self.set_shuffle(!self.shuffle);
             self.notify(if self.shuffle {
                 "Shuffle: On"
             } else {
@@ -524,7 +523,7 @@ impl App {
             return;
         }
         if self.config.keys.matches(Action::Repeat, key) {
-            self.repeat = self.repeat.next();
+            self.set_repeat(self.repeat.next());
             self.notify(format!("Repeat: {}", self.repeat.label()));
             return;
         }
@@ -1071,6 +1070,7 @@ impl App {
             if let Some(audio) = &self.audio {
                 audio.toggle_pause();
             }
+            self.dirty = true;
             return;
         }
 
@@ -1081,6 +1081,84 @@ impl App {
             let context = self.filtered_indices.clone();
             let pos = self.library_state.selected().unwrap_or(0);
             self.play_with_context(track_id, context, pos);
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn play_or_resume(&mut self) {
+        if self.current_track.is_some() {
+            if self.is_paused()
+                && let Some(audio) = &self.audio
+            {
+                audio.toggle_pause();
+                self.dirty = true;
+            }
+            return;
+        }
+        self.toggle_play_pause();
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn pause_playback(&mut self) {
+        if self.is_playing()
+            && let Some(audio) = &self.audio
+        {
+            audio.toggle_pause();
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_shuffle(&mut self, enabled: bool) {
+        if self.shuffle == enabled {
+            return;
+        }
+        self.shuffle = enabled;
+        self.rebuild_play_order(self.context_pos);
+        self.dirty = true;
+    }
+
+    pub fn set_repeat(&mut self, mode: RepeatMode) {
+        if self.repeat == mode {
+            return;
+        }
+        self.repeat = mode;
+        self.dirty = true;
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_volume_ratio(&mut self, ratio: f64) {
+        let clamped = ratio.clamp(0.0, 1.5) as f32;
+        if let Some(audio) = &mut self.audio {
+            audio.set_volume(clamped);
+        }
+        self.config.volume = ((clamped * 100.0).round() as u16).min(150) as u8;
+        self.dirty = true;
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn seek_relative_us(&mut self, offset_us: i64) {
+        let current_us = self.position().as_micros() as i128;
+        let target_us = (current_us + offset_us as i128).max(0) as u64;
+        self.seek_to_duration(Duration::from_micros(target_us));
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn seek_absolute_us(&mut self, pos_us: i64) {
+        self.seek_to_duration(Duration::from_micros(pos_us.max(0) as u64));
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn seek_to_duration(&mut self, target: Duration) {
+        if self.current_track.is_none() {
+            return;
+        }
+        if let Some(audio) = &self.audio
+            && let Err(e) = audio.seek_to(target)
+        {
+            self.notify_error(e);
+        } else {
+            self.last_drawn_sec = u64::MAX;
+            self.dirty = true;
         }
     }
 
@@ -1238,7 +1316,7 @@ impl App {
         }
     }
 
-    fn stop_playback(&mut self) {
+    pub fn stop_playback(&mut self) {
         if let Some(audio) = &mut self.audio {
             audio.stop();
         }

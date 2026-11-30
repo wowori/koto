@@ -336,17 +336,27 @@ impl AudioEngine {
         }
         let current = self.player.get_pos();
         let target = if delta_secs >= 0 {
-            let next = current.saturating_add(Duration::from_secs(delta_secs as u64));
-            match self.current_duration {
-                Some(dur) if dur > Duration::from_secs(1) => next.min(dur.saturating_sub(Duration::from_millis(250))),
-                _ => next,
-            }
+            current.saturating_add(Duration::from_secs(delta_secs as u64))
         } else {
             current.saturating_sub(Duration::from_secs((-delta_secs) as u64))
         };
 
+        self.seek_to(target)
+    }
+
+    pub fn seek_to(&self, target: Duration) -> Result<(), String> {
+        if self.player.empty() {
+            return Ok(());
+        }
+        let clamped = match self.current_duration {
+            Some(dur) if dur > Duration::from_secs(1) => {
+                target.min(dur.saturating_sub(Duration::from_millis(250)))
+            }
+            _ => target,
+        };
+
         self.player
-            .try_seek(target)
+            .try_seek(clamped)
             .map_err(|e| format!("Seek not supported for this file: {e}"))
     }
 
