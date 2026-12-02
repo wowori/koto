@@ -42,10 +42,14 @@ fn print_help() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = load_or_create_config();
+    let disk_visualizer = cfg.visualizer.clone();
+    let disk_cover = cfg.cover_mode;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut use_cache = true;
     let mut check_decode_paths: Vec<PathBuf> = Vec::new();
     let mut cli_theme = false;
+    let mut cli_visualizer = false;
+    let mut cli_cover = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -63,8 +67,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--no-cache" => use_cache = false,
-            "--no-cover" => cfg.cover_mode = CoverMode::Hidden,
-            "--no-viz" => cfg.visualizer = "off".to_string(),
+            "--no-cover" => {
+                cfg.cover_mode = CoverMode::Hidden;
+                cli_cover = true;
+            }
+            "--no-viz" => {
+                cfg.visualizer = "off".to_string();
+                cli_visualizer = true;
+            }
             "--autoplay" => {
                 if let Some(mode_str) = args.next()
                     && let Some(mode) = AutoplayMode::parse(&mode_str)
@@ -130,6 +140,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app.start_autoplay();
     }
+    let start_visualizer = app.visualizer_style;
+    let start_cover = app.cover_mode;
 
     let mut mpris = MprisService::start(&app);
 
@@ -139,8 +151,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(mpris);
 
     let save_theme = !cli_theme || app.theme.name != initial_theme_name;
-    save_runtime_settings(&config_path(), &app.runtime_settings(save_theme));
+    let mut settings = app.runtime_settings(save_theme);
+    if cli_override_unchanged(cli_visualizer, &start_visualizer, &app.visualizer_style) {
+        settings.visualizer = disk_visualizer.clone();
+    }
+    if cli_override_unchanged(cli_cover, &start_cover, &app.cover_mode) {
+        settings.cover = disk_cover.label().to_ascii_lowercase();
+    }
+    save_runtime_settings(&config_path(), &settings);
     res
+}
+
+fn cli_override_unchanged<T: PartialEq>(flag_given: bool, start: &T, current: &T) -> bool {
+    flag_given && current == start
 }
 
 fn run_loop(
@@ -184,4 +207,46 @@ fn run_loop(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::VisualizerStyle;
+
+    #[test]
+    fn flag_off_never_restores() {
+        assert!(!cli_override_unchanged(
+            false,
+            &VisualizerStyle::Bars,
+            &VisualizerStyle::Off
+        ));
+    }
+
+    #[test]
+    fn flag_on_and_unchanged_restores() {
+        assert!(cli_override_unchanged(
+            true,
+            &VisualizerStyle::Off,
+            &VisualizerStyle::Off
+        ));
+    }
+
+    #[test]
+    fn flag_on_and_changed_persists_runtime() {
+        assert!(!cli_override_unchanged(
+            true,
+            &CoverMode::Hidden,
+            &CoverMode::Mono
+        ));
+    }
+
+    #[test]
+    fn flag_on_and_changed_back_to_start_restores() {
+        let start = VisualizerStyle::Off;
+        let mut current = VisualizerStyle::Bars;
+        assert!(!cli_override_unchanged(true, &start, &current));
+        current = start;
+        assert!(cli_override_unchanged(true, &start, &current));
+    }
 }
