@@ -38,7 +38,7 @@ impl CoverCache {
         self.cached_lines.clear();
         // Downscale immediately to max 128x128 (~64 KB RAM) instead of keeping full multi-MB art.
         self.image = load_cover_bytes(path)
-            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .and_then(|bytes| decode_cover(&bytes))
             .map(|img| img.thumbnail(128, 128));
     }
 
@@ -86,6 +86,25 @@ impl CoverCache {
             })
             .collect()
     }
+}
+
+const MAX_COVER_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_COVER_DIMENSION: u32 = 8192;
+
+fn decode_cover(bytes: &[u8]) -> Option<DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_COVER_ALLOC);
+    limits.max_image_width = Some(MAX_COVER_DIMENSION);
+    limits.max_image_height = Some(MAX_COVER_DIMENSION);
+    decode_cover_with_limits(bytes, limits)
+}
+
+fn decode_cover_with_limits(bytes: &[u8], limits: image::Limits) -> Option<DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 fn build_halfblock_lines(
@@ -183,7 +202,36 @@ fn build_vinyl_fallback(width: u16, height: u16, theme: &Theme) -> Vec<Line<'sta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgb};
+    use image::{ImageBuffer, ImageFormat, Rgb};
+    use std::io::Cursor;
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let img = DynamicImage::new_rgb8(width, height);
+        let mut bytes = Cursor::new(Vec::new());
+        img.write_to(&mut bytes, ImageFormat::Png).expect("encode png");
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn decode_cover_accepts_valid_png() {
+        let bytes = png_bytes(4, 4);
+        let img = decode_cover(&bytes).expect("decode png");
+        assert_eq!(img.dimensions(), (4, 4));
+    }
+
+    #[test]
+    fn decode_cover_rejects_oversized_dimensions() {
+        let bytes = png_bytes(4, 4);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(2);
+        assert!(decode_cover_with_limits(&bytes, limits).is_none());
+    }
+
+    #[test]
+    fn decode_cover_rejects_malformed_bytes() {
+        assert!(decode_cover(b"not an image").is_none());
+        assert!(decode_cover(&[]).is_none());
+    }
 
     #[test]
     fn halfblock_renders_both_color_and_mono() {

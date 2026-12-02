@@ -34,6 +34,8 @@ const COVER_FILENAMES: &[&str] = &[
 
 const CACHE_HEADER: &str = "#KOTO_CACHE_V2";
 
+const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct Track {
     pub id: usize,
@@ -782,15 +784,23 @@ pub fn sanitize_playlist_filename(name: &str) -> String {
 
 /// Extracts cover image bytes from embedded audio tags or common folder cover files.
 pub fn load_cover_bytes(track_path: &Path) -> Option<Vec<u8>> {
+    load_cover_bytes_with_limit(track_path, MAX_COVER_BYTES)
+}
+
+fn load_cover_bytes_with_limit(track_path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     if let Ok(probe) = Probe::open(track_path)
         && let Ok(guessed) = probe.guess_file_type()
         && let Ok(tagged) = guessed.read()
     {
         for tag in [tagged.primary_tag(), tagged.first_tag()].into_iter().flatten() {
-            if let Some(pic) = tag.get_picture_type(PictureType::CoverFront) {
-                return Some(pic.data().to_vec());
-            }
-            if let Some(pic) = tag.pictures().first() {
+            let candidates = tag
+                .get_picture_type(PictureType::CoverFront)
+                .into_iter()
+                .chain(tag.pictures().first());
+            for pic in candidates {
+                if pic.data().len() as u64 > max_bytes {
+                    continue;
+                }
                 return Some(pic.data().to_vec());
             }
         }
@@ -812,12 +822,22 @@ pub fn load_cover_bytes(track_path: &Path) -> Option<Vec<u8>> {
         if let Some(priority) = COVER_FILENAMES.iter().position(|&c| c == lower)
             && best.as_ref().is_none_or(|(best_prio, _)| priority < *best_prio)
         {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > max_bytes {
+                continue;
+            }
             best = Some((priority, path));
         }
     }
 
     if let Some((_, cover_path)) = best {
-        return fs::read(cover_path).ok();
+        let bytes = fs::read(cover_path).ok()?;
+        if bytes.len() as u64 > max_bytes {
+            return None;
+        }
+        return Some(bytes);
     }
 
     None
@@ -984,6 +1004,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn cover_bytes_respects_size_limit() {
+        let dir = TempDir::new("cover-limit");
+        let track = dir.path().join("track.mp3");
+        let cover = dir.path().join("cover.jpg");
+        fs::write(&cover, vec![0u8; 100]).expect("write fake cover");
+
+        assert!(load_cover_bytes_with_limit(&track, 50).is_none());
+        let loaded = load_cover_bytes_with_limit(&track, 100).expect("cover within limit");
+        assert_eq!(loaded.len(), 100);
     }
 
     fn sample_meta() -> CachedMeta {
