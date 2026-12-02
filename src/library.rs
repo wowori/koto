@@ -44,6 +44,7 @@ pub struct Track {
     pub track_number: Option<u32>,
     pub duration: Option<Duration>,
     pub(crate) search_haystack: String,
+    pub(crate) title_lower: String,
 }
 
 impl Track {
@@ -168,9 +169,10 @@ fn build_track(
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled");
 
+    let title_lower = title.to_lowercase();
     let search_haystack = format!(
         "{} {} {} {}",
-        title.to_lowercase(),
+        title_lower,
         artist.to_lowercase(),
         album.to_lowercase(),
         file_stem.to_lowercase()
@@ -185,7 +187,20 @@ fn build_track(
         track_number,
         duration,
         search_haystack,
+        title_lower,
     }
+}
+
+/// Sorts tracks case-insensitively by artist, album, track number, then title.
+fn sort_tracks(tracks: &mut [Track]) {
+    tracks.sort_by_cached_key(|t| {
+        (
+            t.artist.to_lowercase(),
+            t.album.to_lowercase(),
+            t.track_number.unwrap_or(u32::MAX),
+            t.title_lower.clone(),
+        )
+    });
 }
 
 pub fn probe_track(id: usize, path: PathBuf) -> Track {
@@ -328,18 +343,7 @@ pub fn load_library(inputs: &[PathBuf], use_cache: bool) -> LibraryData {
         }
     }
 
-    tracks.sort_by(|a, b| {
-        a.artist
-            .to_lowercase()
-            .cmp(&b.artist.to_lowercase())
-            .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
-            .then_with(|| {
-                a.track_number
-                    .unwrap_or(u32::MAX)
-                    .cmp(&b.track_number.unwrap_or(u32::MAX))
-            })
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-    });
+    sort_tracks(&mut tracks);
 
     for (idx, track) in tracks.iter_mut().enumerate() {
         track.id = idx;
@@ -709,7 +713,7 @@ pub fn search_tracks(tracks: &[Track], query: &str) -> Vec<usize> {
 }
 
 fn score_track(track: &Track, full_query: &str, terms: &[&str]) -> Option<i32> {
-    let title_lower = track.title.to_lowercase();
+    let title_lower = &track.title_lower;
 
     if title_lower.starts_with(full_query) {
         return Some(1000);
@@ -723,7 +727,7 @@ fn score_track(track: &Track, full_query: &str, terms: &[&str]) -> Option<i32> {
         return Some(600 + title_hits * 50);
     }
 
-    if let Some(gap_penalty) = fuzzy_subsequence(&title_lower, full_query) {
+    if let Some(gap_penalty) = fuzzy_subsequence(title_lower, full_query) {
         return Some(400 - gap_penalty.min(300));
     }
     if let Some(gap_penalty) = fuzzy_subsequence(&track.search_haystack, full_query) {
@@ -774,6 +778,7 @@ mod tests {
             track_number: Some(id as u32 + 1),
             duration: Some(Duration::from_secs(180)),
             search_haystack: haystack,
+            title_lower: title.to_lowercase(),
         }
     }
 
@@ -793,6 +798,27 @@ mod tests {
 
         let fuzzy = search_tracks(&tracks, "fthr");
         assert_eq!(fuzzy, vec![2]);
+    }
+
+    #[test]
+    fn sort_is_case_insensitive_and_unicode_aware() {
+        let mut tracks = vec![
+            mock_track(0, "beta", "Ámbar", "Éter"),
+            mock_track(1, "Alpha", "alpha", "zzz"),
+            mock_track(2, "gamma", "alpha", "zzz"),
+            mock_track(3, "Álpha", "Alpha", "zzz"),
+            mock_track(4, "A", "zeta", "aa"),
+        ];
+        sort_tracks(&mut tracks);
+        let titles: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha", "gamma", "Álpha", "A", "beta"]);
+    }
+
+    #[test]
+    fn search_matches_non_ascii_title_case_insensitively() {
+        let tracks = vec![mock_track(0, "Björk – Jóga", "Björk", "Homogenic")];
+        assert_eq!(search_tracks(&tracks, "jóga"), vec![0]);
+        assert_eq!(search_tracks(&tracks, "JÓGA"), vec![0]);
     }
 
     #[test]

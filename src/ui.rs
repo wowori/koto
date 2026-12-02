@@ -1312,6 +1312,7 @@ mod tests {
                 track_number: Some(i as u32 + 1),
                 duration: Some(Duration::from_secs(195)),
                 search_haystack: format!("cozy track {i} lofi artist {i} late night"),
+                title_lower: format!("cozy track {i}"),
             })
             .collect();
 

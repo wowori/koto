@@ -1486,6 +1486,7 @@ mod tests {
                 track_number: Some(i as u32 + 1),
                 duration: Some(Duration::from_secs(120)),
                 search_haystack: format!("song {i} artist {i} album"),
+                title_lower: format!("song {i}"),
             })
             .collect();
 
