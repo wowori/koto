@@ -1023,6 +1023,19 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    if app.is_scanning() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_width(" ⟳ Scanning library…", area.width as usize),
+                Style::default()
+                    .fg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            area,
+        );
+        return;
+    }
+
     let k = &app.config.keys;
     let hints = format!(
         " {} pause │ {}/{} prev/next │ {} queue │ {} search │ {} theme ({}) │ {} help │ {} quit",

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -182,6 +182,9 @@ pub struct App {
     last_drawn_sec: u64,
     rng_state: u64,
     audio: Option<AudioEngine>,
+
+    scan_rx: Option<std::sync::mpsc::Receiver<LibraryData>>,
+    search_deadline: Option<Instant>,
 }
 
 impl App {
@@ -266,11 +269,17 @@ impl App {
             last_drawn_sec: u64::MAX,
             rng_state: seed,
             audio,
+            scan_rx: None,
+            search_deadline: None,
         }
     }
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scan_rx.is_some()
     }
 
     pub fn start_autoplay(&mut self) {
@@ -362,12 +371,41 @@ impl App {
     pub fn needs_fast_tick(&self) -> bool {
         (self.is_playing() && self.visualizer_style != VisualizerStyle::Off)
             || self.bars.iter().any(|&v| v > 0.001)
+            || self.search_deadline.is_some()
     }
 
     /// Updates playback progression and visualizer spectrum. Returns `true` if a redraw is needed.
     pub fn tick(&mut self, viz_bands: usize) -> bool {
         let mut redraw = self.dirty;
         self.dirty = false;
+
+        if self.scan_rx.is_some() {
+            let result = self
+                .scan_rx
+                .as_ref()
+                .expect("scan receiver present")
+                .try_recv();
+            match result {
+                Ok(data) => {
+                    self.scan_rx = None;
+                    self.apply_scan_result(data);
+                    redraw = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                    self.notify_error("Library scan failed");
+                    redraw = true;
+                }
+            }
+        }
+
+        if let Some(deadline) = self.search_deadline
+            && Instant::now() >= deadline
+        {
+            self.flush_search();
+            redraw = true;
+        }
 
         if let Some(t) = &self.toast
             && Instant::now() >= t.expires_at
@@ -542,7 +580,7 @@ impl App {
             return;
         }
         if self.config.keys.matches(Action::Rescan, key) {
-            self.rescan_library();
+            self.start_rescan();
             return;
         }
 
@@ -567,21 +605,178 @@ impl App {
         self.notify(format!("Theme: {}", self.theme.name));
     }
 
-    fn rescan_library(&mut self) {
-        self.stop_playback();
-        let data = load_library(&self.scan_paths, false);
-        let count = data.tracks.len();
-        self.tracks = data.tracks;
-        self.playlists = data.playlists;
-        self.root_label = data.root_label;
+    fn start_rescan(&mut self) {
+        if self.scan_rx.is_some() {
+            self.notify("Rescan already running");
+            return;
+        }
+
+        let paths = self.scan_paths.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("koto-scan".into())
+            .spawn(move || {
+                let data = load_library(&paths, true);
+                let _ = tx.send(data);
+            });
+
+        match spawned {
+            Ok(_) => {
+                self.scan_rx = Some(rx);
+                self.notify("Scanning library…");
+                self.dirty = true;
+            }
+            Err(e) => self.notify_error(format!("Failed to start scan: {e}")),
+        }
+    }
+
+    fn apply_scan_result(&mut self, data: LibraryData) {
+        let LibraryData {
+            tracks,
+            playlists,
+            root_label,
+        } = data;
+
+        let new_path_to_id: HashMap<PathBuf, usize> =
+            tracks.iter().map(|t| (t.path.clone(), t.id)).collect();
+
+        let old_current_path = self
+            .current_track
+            .and_then(|id| self.tracks.get(id))
+            .map(|t| t.path.clone());
+        let old_up_next: Vec<PathBuf> = self
+            .up_next
+            .iter()
+            .filter_map(|&id| self.tracks.get(id))
+            .map(|t| t.path.clone())
+            .collect();
+        let old_history: Vec<PathBuf> = self
+            .history
+            .iter()
+            .filter_map(|&id| self.tracks.get(id))
+            .map(|t| t.path.clone())
+            .collect();
+        let old_context_paths: Vec<Option<PathBuf>> = self
+            .context_tracks
+            .iter()
+            .map(|&id| self.tracks.get(id).map(|t| t.path.clone()))
+            .collect();
+
+        self.tracks = tracks;
+        self.playlists = playlists;
+        self.root_label = root_label;
+
+        let new_current = old_current_path
+            .as_ref()
+            .and_then(|p| new_path_to_id.get(p).copied());
+        let mut playback_stopped = false;
+        match (&old_current_path, new_current) {
+            (Some(_), Some(id)) => {
+                self.current_track = Some(id);
+                if let Some(path) = self.tracks.get(id).map(|t| t.path.clone()) {
+                    self.cover_cache.set_track(id, &path);
+                }
+            }
+            (Some(_), None) => {
+                self.stop_playback();
+                playback_stopped = true;
+            }
+            (None, _) => self.current_track = None,
+        }
+
+        self.up_next = old_up_next
+            .iter()
+            .filter_map(|p| new_path_to_id.get(p).copied())
+            .collect();
+        self.history = old_history
+            .iter()
+            .filter_map(|p| new_path_to_id.get(p).copied())
+            .collect();
+        if self.history.len() > 200 {
+            let excess = self.history.len() - 200;
+            self.history.drain(0..excess);
+        }
+        self.sync_queue_selection();
+
+        // Map old context indices to new ones, dropping files that disappeared.
+        let mut context_map: Vec<Option<usize>> = Vec::with_capacity(old_context_paths.len());
+        let mut new_context: Vec<usize> = Vec::with_capacity(old_context_paths.len());
+        for path in &old_context_paths {
+            match path.as_ref().and_then(|p| new_path_to_id.get(p).copied()) {
+                Some(id) => {
+                    context_map.push(Some(new_context.len()));
+                    new_context.push(id);
+                }
+                None => context_map.push(None),
+            }
+        }
+
+        match new_current {
+            Some(current_id) if !new_context.is_empty() => {
+                if let Some(context_pos) = new_context.iter().position(|&id| id == current_id) {
+                    let mut seen = vec![false; new_context.len()];
+                    let mut new_order: Vec<usize> = Vec::with_capacity(self.play_order.len());
+                    for &old_idx in &self.play_order {
+                        let Some(Some(new_idx)) = context_map.get(old_idx) else {
+                            continue;
+                        };
+                        if !seen[*new_idx] {
+                            seen[*new_idx] = true;
+                            new_order.push(*new_idx);
+                        }
+                    }
+                    self.context_tracks = new_context;
+                    self.context_pos = context_pos;
+                    if new_order.len() != self.context_tracks.len() {
+                        self.rebuild_play_order(context_pos);
+                    } else {
+                        self.play_order_pos = new_order
+                            .iter()
+                            .position(|&idx| self.context_tracks[idx] == current_id)
+                            .unwrap_or(0);
+                        self.play_order = new_order;
+                    }
+                } else {
+                    self.reset_context_to_library(current_id);
+                }
+            }
+            Some(current_id) => self.reset_context_to_library(current_id),
+            None => {
+                self.context_tracks.clear();
+                self.context_pos = 0;
+                self.play_order.clear();
+                self.play_order_pos = 0;
+            }
+        }
+
         self.filtered_indices = search_tracks(&self.tracks, &self.search_query);
-        self.library_state
-            .select((!self.filtered_indices.is_empty()).then_some(0));
-        self.context_tracks.clear();
-        self.play_order.clear();
-        self.up_next.clear();
-        self.history.clear();
-        self.notify(format!("Rescanned: {count} tracks"));
+        clamp_list_selection(&mut self.library_state, self.filtered_indices.len());
+        clamp_list_selection(&mut self.search_state, self.filtered_indices.len());
+        clamp_list_selection(&mut self.queue_state, self.up_next.len());
+        clamp_list_selection(&mut self.playlist_list_state, self.playlists.len());
+        self.playlist_tracks_state.select(None);
+        self.reset_playlist_track_selection();
+
+        self.search_deadline = None;
+        self.dirty = true;
+        let count = self.tracks.len();
+        let message = if playback_stopped {
+            format!("Rescanned: {count} tracks (playback stopped)")
+        } else {
+            format!("Rescanned: {count} tracks")
+        };
+        self.notify(message);
+    }
+
+    fn reset_context_to_library(&mut self, current_id: usize) {
+        self.context_tracks = (0..self.tracks.len()).collect();
+        let context_pos = self
+            .context_tracks
+            .iter()
+            .position(|&id| id == current_id)
+            .unwrap_or(0);
+        self.context_pos = context_pos;
+        self.rebuild_play_order(context_pos);
     }
 
     fn handle_library_key(&mut self, key: KeyEvent) {
@@ -832,6 +1027,7 @@ impl App {
     fn handle_search_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
+                self.search_deadline = None;
                 self.search_active = false;
                 self.clear_search_filter();
             }
@@ -848,16 +1044,19 @@ impl App {
                 move_list_selection(&mut self.search_state, self.filtered_indices.len(), -1);
             }
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.flush_search();
                 if let Some(track_id) = self.selected_search_track() {
                     self.enqueue_back(track_id);
                 }
             }
             KeyCode::Char('i') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.flush_search();
                 if let Some(track_id) = self.selected_search_track() {
                     self.enqueue_next(track_id);
                 }
             }
             KeyCode::Enter => {
+                self.flush_search();
                 if let Some(track_id) = self.selected_search_track() {
                     self.search_active = false;
                     let all: Vec<usize> = (0..self.tracks.len()).collect();
@@ -872,11 +1071,11 @@ impl App {
             }
             KeyCode::Backspace => {
                 self.search_query.pop();
-                self.refresh_search();
+                self.schedule_search();
             }
             KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 self.search_query.push(c);
-                self.refresh_search();
+                self.schedule_search();
             }
             _ => {}
         }
@@ -979,6 +1178,16 @@ impl App {
     pub fn open_search(&mut self) {
         self.search_active = true;
         self.active_tab = MainTab::Library;
+        self.refresh_search();
+    }
+
+    fn schedule_search(&mut self) {
+        self.search_deadline = Some(Instant::now() + Duration::from_millis(40));
+        self.dirty = true;
+    }
+
+    fn flush_search(&mut self) {
+        self.search_deadline = None;
         self.refresh_search();
     }
 
@@ -1458,6 +1667,14 @@ fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+fn clamp_list_selection(state: &mut ListState, len: usize) {
+    if len == 0 {
+        state.select(None);
+    } else if let Some(selected) = state.selected() {
+        state.select(Some(selected.min(len - 1)));
+    }
+}
+
 fn move_list_selection(state: &mut ListState, len: usize, delta: isize) {
     if len == 0 {
         state.select(None);
@@ -1475,20 +1692,30 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
+    fn make_track(id: usize, file_idx: usize) -> Track {
+        Track {
+            id,
+            path: PathBuf::from(format!("/tmp/track_{file_idx}.mp3")),
+            title: format!("Song {file_idx}"),
+            artist: format!("Artist {file_idx}"),
+            album: "Album".into(),
+            track_number: Some(file_idx as u32 + 1),
+            duration: Some(Duration::from_secs(120)),
+            search_haystack: format!("song {file_idx} artist {file_idx} album"),
+            title_lower: format!("song {file_idx}"),
+        }
+    }
+
+    fn make_library(tracks: Vec<Track>, root_label: &str) -> LibraryData {
+        LibraryData {
+            tracks,
+            playlists: Vec::new(),
+            root_label: root_label.into(),
+        }
+    }
+
     fn make_app(count: usize) -> App {
-        let tracks = (0..count)
-            .map(|i| Track {
-                id: i,
-                path: PathBuf::from(format!("/tmp/track_{i}.mp3")),
-                title: format!("Song {i}"),
-                artist: format!("Artist {i}"),
-                album: "Album".into(),
-                track_number: Some(i as u32 + 1),
-                duration: Some(Duration::from_secs(120)),
-                search_haystack: format!("song {i} artist {i} album"),
-                title_lower: format!("song {i}"),
-            })
-            .collect();
+        let tracks = (0..count).map(|i| make_track(i, i)).collect();
 
         App::new(
             LibraryData {
@@ -1528,7 +1755,8 @@ mod tests {
         assert!(app.search_active);
 
         app.handle_key(KeyEvent::from(KeyCode::Char('2')));
-        assert_eq!(app.filtered_indices, vec![2]);
+        assert_eq!(app.filtered_indices, vec![0, 1, 2, 3]);
+        assert!(app.search_deadline.is_some());
 
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(!app.search_active);
@@ -1602,4 +1830,129 @@ mod tests {
         rand_app.start_autoplay();
         assert!(rand_app.current_track.is_some());
     }
+    #[test]
+    fn search_debounce_flushes_before_enter_and_queue() {
+        let mut app = make_app(4);
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        assert_eq!(app.filtered_indices, vec![0, 1, 2, 3]);
+        assert!(app.search_deadline.is_some());
+
+        app.flush_search();
+        assert!(app.search_deadline.is_none());
+        assert_eq!(app.filtered_indices, vec![2]);
+
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.current_track, Some(2));
+
+        let mut app = make_app(4);
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+        assert!(app.search_deadline.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.up_next.back(), Some(&3));
+    }
+
+    #[test]
+    fn rescan_preserves_current_track_by_path_after_renumbering() {
+        let mut app = make_app(4);
+        app.play_with_context(1, vec![0, 1, 2, 3], 1);
+        assert_eq!(app.current_track, Some(1));
+
+        let tracks = vec![
+            make_track(0, 3),
+            make_track(1, 1),
+            make_track(2, 0),
+            make_track(3, 2),
+        ];
+        app.apply_scan_result(make_library(tracks, "/new-root"));
+
+        assert_eq!(app.current_track, Some(1));
+        assert_eq!(
+            app.current_track_ref().map(|t| t.path.clone()),
+            Some(PathBuf::from("/tmp/track_1.mp3"))
+        );
+        assert_eq!(app.root_label, "/new-root");
+        assert_eq!(app.context_tracks, vec![2, 1, 3, 0]);
+        assert_eq!(app.context_pos, 1);
+        assert_eq!(app.play_order, vec![0, 1, 2, 3]);
+        assert_eq!(app.play_order_pos, 1);
+    }
+
+    #[test]
+    fn rescan_remaps_queue_history_context_and_play_order() {
+        let mut app = make_app(5);
+        app.current_track = Some(1);
+        app.context_tracks = vec![0, 1, 2, 3, 4];
+        app.context_pos = 1;
+        app.play_order = vec![3, 1, 4, 0, 2];
+        app.play_order_pos = 1;
+        app.history = vec![4, 0];
+        app.up_next = std::collections::VecDeque::from(vec![3, 2]);
+        app.queue_state.select(Some(1));
+
+        let tracks = vec![
+            make_track(0, 4),
+            make_track(1, 1),
+            make_track(2, 3),
+            make_track(3, 2),
+        ];
+        app.apply_scan_result(make_library(tracks, "/tmp"));
+
+        assert_eq!(app.current_track, Some(1));
+        assert_eq!(app.up_next, std::collections::VecDeque::from(vec![2, 3]));
+        assert_eq!(app.history, vec![0]);
+        assert_eq!(app.context_tracks, vec![1, 3, 2, 0]);
+        assert_eq!(app.context_pos, 0);
+        assert_eq!(app.play_order, vec![2, 0, 3, 1]);
+        assert_eq!(app.play_order_pos, 1);
+        assert_eq!(app.context_tracks[app.play_order[app.play_order_pos]], 1);
+
+        assert!(app.up_next.iter().all(|&id| id < app.tracks.len()));
+        assert!(app.history.iter().all(|&id| id < app.tracks.len()));
+        assert!(app.context_tracks.iter().all(|&id| id < app.tracks.len()));
+        assert!(app.play_order.iter().all(|&idx| idx < app.context_tracks.len()));
+        assert_eq!(app.queue_state.selected(), Some(app.up_next.len() - 1));
+    }
+
+    #[test]
+    fn rescan_stops_playback_when_current_file_disappeared() {
+        let mut app = make_app(3);
+        app.play_with_context(1, vec![0, 1, 2], 1);
+        app.up_next.push_back(2);
+        app.history.push(0);
+
+        let tracks = vec![make_track(0, 0), make_track(1, 2)];
+        app.apply_scan_result(make_library(tracks, "/tmp"));
+
+        assert_eq!(app.current_track, None);
+        assert!(app.context_tracks.is_empty());
+        assert!(app.play_order.is_empty());
+        assert_eq!(app.context_pos, 0);
+        assert_eq!(app.play_order_pos, 0);
+        assert_eq!(app.up_next, std::collections::VecDeque::from(vec![1]));
+    }
+
+    #[test]
+    fn rescan_replaces_playlists_and_root_label() {
+        let mut app = make_app(2);
+        let tracks = vec![make_track(0, 0)];
+        let library = LibraryData {
+            tracks,
+            playlists: vec![Playlist {
+                name: "Mix".into(),
+                file_path: PathBuf::from("/tmp/mix.m3u8"),
+                track_ids: vec![0],
+                editable: true,
+            }],
+            root_label: "/music".into(),
+        };
+        app.apply_scan_result(library);
+
+        assert_eq!(app.root_label, "/music");
+        assert_eq!(app.playlists.len(), 1);
+        assert_eq!(app.playlists[0].name, "Mix");
+        assert_eq!(app.filtered_indices, vec![0]);
+    }
 }
+
