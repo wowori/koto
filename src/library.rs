@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ const COVER_FILENAMES: &[&str] = &[
     "album.png",
 ];
 
-const CACHE_HEADER: &str = "#KOTO_CACHE_V1";
+const CACHE_HEADER: &str = "#KOTO_CACHE_V2";
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -82,7 +82,7 @@ pub struct LibraryData {
 #[derive(Clone)]
 struct CachedMeta {
     size: u64,
-    mtime_secs: u64,
+    mtime_nanos: u64,
     duration_ms: u64,
     track_number: Option<u32>,
     title: String,
@@ -146,13 +146,68 @@ fn cache_file_path() -> PathBuf {
 fn file_signature(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     let size = meta.len();
-    let mtime_secs = meta
+    let mtime_nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
         .unwrap_or(0);
-    Some((size, mtime_secs))
+    Some((size, mtime_nanos))
+}
+
+/// Encodes a path so it can be stored in a tab-separated cache without lossy
+/// conversion. On Unix the raw `OsStr` bytes are hex-encoded, which keeps
+/// non-UTF8 filenames distinct and round-trippable.
+#[cfg(unix)]
+fn encode_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("u:");
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn decode_path(encoded: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    fn hex_val(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let hex = encoded.strip_prefix("u:")?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    for pair in raw.as_chunks::<2>().0 {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        bytes.push((hi << 4) | lo);
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(not(unix))]
+fn encode_path(path: &Path) -> String {
+    format!("s:{}", path.to_string_lossy())
+}
+
+#[cfg(not(unix))]
+fn decode_path(encoded: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(encoded.strip_prefix("s:")?))
 }
 
 fn build_track(
@@ -296,38 +351,42 @@ pub fn load_library(inputs: &[PathBuf], use_cache: bool) -> LibraryData {
 
     let mut tracks: Vec<Track> = Vec::with_capacity(audio_paths.len());
     let mut misses: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
+    let mut scanned: HashSet<PathBuf> = HashSet::with_capacity(audio_paths.len());
 
     for path in audio_paths {
         let sig = if use_cache { file_signature(&path) } else { None };
-        if let Some((size, mtime_secs)) = sig
+        if let Some((size, mtime_nanos)) = sig
             && let Some(cached) = cache.get(&path)
             && cached.size == size
-            && cached.mtime_secs == mtime_secs
+            && cached.mtime_nanos == mtime_nanos
         {
             let dur = (cached.duration_ms > 0).then(|| Duration::from_millis(cached.duration_ms));
             tracks.push(build_track(
                 0,
-                path,
+                path.clone(),
                 cached.title.clone(),
                 cached.artist.clone(),
                 cached.album.clone(),
                 cached.track_number,
                 dur,
             ));
+            scanned.insert(path);
             continue;
         }
+        scanned.insert(path.clone());
         misses.push((path, sig));
     }
 
-    if !misses.is_empty() {
+    let probed_any = !misses.is_empty();
+    if probed_any {
         let probed = probe_tracks_parallel(&misses);
         for (track, sig) in probed {
-            if use_cache && let Some((size, mtime_secs)) = sig {
+            if use_cache && let Some((size, mtime_nanos)) = sig {
                 cache.insert(
                     track.path.clone(),
                     CachedMeta {
                         size,
-                        mtime_secs,
+                        mtime_nanos,
                         duration_ms: track.duration.map(|d| d.as_millis() as u64).unwrap_or(0),
                         track_number: track.track_number,
                         title: track.title.clone(),
@@ -338,7 +397,11 @@ pub fn load_library(inputs: &[PathBuf], use_cache: bool) -> LibraryData {
             }
             tracks.push(track);
         }
-        if use_cache {
+    }
+
+    if use_cache {
+        let pruned = prune_cache(&mut cache, &scanned, &scan_roots);
+        if probed_any || pruned {
             let _ = save_cache_map(&cache);
         }
     }
@@ -420,8 +483,11 @@ fn probe_tracks_parallel(items: &[(PathBuf, Option<(u64, u64)>)]) -> Vec<(Track,
 }
 
 fn load_cache_map() -> HashMap<PathBuf, CachedMeta> {
+    load_cache_map_from(&cache_file_path())
+}
+
+fn load_cache_map_from(path: &Path) -> HashMap<PathBuf, CachedMeta> {
     let mut map = HashMap::new();
-    let path = cache_file_path();
     let Ok(file) = fs::File::open(path) else {
         return map;
     };
@@ -448,7 +514,7 @@ fn load_cache_map() -> HashMap<PathBuf, CachedMeta> {
         let Ok(size) = parts[1].parse::<u64>() else {
             continue;
         };
-        let Ok(mtime_secs) = parts[2].parse::<u64>() else {
+        let Ok(mtime_nanos) = parts[2].parse::<u64>() else {
             continue;
         };
         let Ok(duration_ms) = parts[3].parse::<u64>() else {
@@ -459,13 +525,15 @@ fn load_cache_map() -> HashMap<PathBuf, CachedMeta> {
         } else {
             parts[4].parse::<u32>().ok()
         };
+        let Some(path) = decode_path(&unescape_tsv(parts[0])) else {
+            continue;
+        };
 
-        let path = PathBuf::from(unescape_tsv(parts[0]));
         map.insert(
             path,
             CachedMeta {
                 size,
-                mtime_secs,
+                mtime_nanos,
                 duration_ms,
                 track_number,
                 title: unescape_tsv(parts[5]),
@@ -479,36 +547,67 @@ fn load_cache_map() -> HashMap<PathBuf, CachedMeta> {
 }
 
 fn save_cache_map(map: &HashMap<PathBuf, CachedMeta>) -> Result<(), std::io::Error> {
-    let path = cache_file_path();
+    save_cache_map_to(&cache_file_path(), map)
+}
+
+fn write_cache_file(
+    tmp_path: &Path,
+    final_path: &Path,
+    map: &HashMap<PathBuf, CachedMeta>,
+) -> Result<(), std::io::Error> {
+    let file = fs::File::create(tmp_path)?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "{CACHE_HEADER}")?;
+    for (track_path, meta) in map {
+        let tn = meta.track_number.map(|n| n.to_string()).unwrap_or_default();
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            escape_tsv(&encode_path(track_path)),
+            meta.size,
+            meta.mtime_nanos,
+            meta.duration_ms,
+            tn,
+            escape_tsv(&meta.title),
+            escape_tsv(&meta.artist),
+            escape_tsv(&meta.album),
+        )?;
+    }
+    writer.flush()?;
+    fs::rename(tmp_path, final_path)
+}
+
+fn save_cache_map_to(
+    path: &Path,
+    map: &HashMap<PathBuf, CachedMeta>,
+) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = path.with_extension("tsv.tmp");
-    {
-        let file = fs::File::create(&tmp_path)?;
-        let mut writer = BufWriter::new(file);
-        writeln!(writer, "{CACHE_HEADER}")?;
-        for (track_path, meta) in map {
-            let tn = meta
-                .track_number
-                .map(|n| n.to_string())
-                .unwrap_or_default();
-            writeln!(
-                writer,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                escape_tsv(&track_path.to_string_lossy()),
-                meta.size,
-                meta.mtime_secs,
-                meta.duration_ms,
-                tn,
-                escape_tsv(&meta.title),
-                escape_tsv(&meta.artist),
-                escape_tsv(&meta.album),
-            )?;
-        }
-        writer.flush()?;
+    // Unique per process so concurrent writers never clobber each other's temp file.
+    let tmp_path = path.with_extension(format!("tsv.{}.tmp", std::process::id()));
+    let result = write_cache_file(&tmp_path, path, map);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    fs::rename(tmp_path, path)
+    result
+}
+
+/// Drops cached entries that were neither found in this scan nor still exist on
+/// disk. Entries outside every scan root are left untouched (and never stat-ed)
+/// so opening a small library does not walk a huge global cache.
+fn prune_cache(
+    cache: &mut HashMap<PathBuf, CachedMeta>,
+    scanned: &HashSet<PathBuf>,
+    roots: &[PathBuf],
+) -> bool {
+    let before = cache.len();
+    cache.retain(|path, _| {
+        scanned.contains(path)
+            || !roots.iter().any(|root| path.starts_with(root))
+            || path.exists()
+    });
+    cache.len() != before
 }
 
 fn escape_tsv(s: &str) -> String {
@@ -565,7 +664,9 @@ fn load_m3u_playlist(
     tracks: &mut Vec<Track>,
     path_to_id: &mut HashMap<PathBuf, usize>,
 ) -> Option<Playlist> {
-    let content = fs::read_to_string(pl_path).ok()?;
+    let raw = fs::read(pl_path).ok()?;
+    let decoded = String::from_utf8_lossy(&raw);
+    let content = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     let base_dir = pl_path.parent().unwrap_or_else(|| Path::new("."));
     let mut track_ids = Vec::new();
 
@@ -610,27 +711,57 @@ fn load_m3u_playlist(
 }
 
 pub fn save_playlist(playlist: &Playlist, tracks: &[Track]) -> Result<(), String> {
-    if let Some(parent) = playlist.file_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create playlists folder: {e}"))?;
-    }
-
+    // Build and validate the whole file before touching the filesystem so a bad
+    // track path cannot leave a partially written playlist behind.
     let mut out = String::from("#EXTM3U\n");
     for &id in &playlist.track_ids {
         if let Some(track) = tracks.get(id) {
+            let Some(track_path) = track.path.to_str() else {
+                return Err(format!(
+                    "Cannot save playlist: unsupported path for \"{}\"",
+                    track.title
+                ));
+            };
+            if track_path.contains(['\n', '\r']) {
+                return Err(format!(
+                    "Cannot save playlist: unsupported path for \"{}\"",
+                    track.title
+                ));
+            }
             let secs = track.duration.map(|d| d.as_secs() as i64).unwrap_or(-1);
             let label = if track.artist.is_empty() {
                 track.title.clone()
             } else {
                 format!("{} - {}", track.artist, track.title)
             };
+            let label = label.replace(['\r', '\n'], " ");
             out.push_str(&format!("#EXTINF:{secs},{label}\n"));
-            out.push_str(&format!("{}\n", track.path.display()));
+            out.push_str(track_path);
+            out.push('\n');
         }
     }
 
-    fs::write(&playlist.file_path, out)
-        .map_err(|e| format!("Failed to save playlist: {e}"))
+    if let Some(parent) = playlist.file_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create playlists folder: {e}"))?;
+    }
+
+    // Write to a unique sibling and rename over the destination so a concurrent
+    // rescan never observes a partially written playlist.
+    let ext = playlist
+        .file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("m3u");
+    let tmp_path = playlist
+        .file_path
+        .with_extension(format!("{ext}.{}.tmp", std::process::id()));
+    let write_result = fs::write(&tmp_path, out)
+        .and_then(|()| fs::rename(&tmp_path, &playlist.file_path));
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result.map_err(|e| format!("Failed to save playlist: {e}"))
 }
 
 pub fn sanitize_playlist_filename(name: &str) -> String {
@@ -825,5 +956,252 @@ mod tests {
     fn tsv_escaping_roundtrips_tabs_and_newlines() {
         let raw = "Track\tName\\With\nSpecial\rChars";
         assert_eq!(unescape_tsv(&escape_tsv(raw)), raw);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "koto-library-test-{}-{}-{tag}",
+                std::process::id(),
+                n
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            TempDir(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_meta() -> CachedMeta {
+        CachedMeta {
+            size: 1,
+            mtime_nanos: 2,
+            duration_ms: 0,
+            track_number: None,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn non_utf8_path(bytes: &[u8]) -> PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+
+        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+
+    #[test]
+    fn path_encoding_roundtrips_and_distinguishes_non_utf8() {
+        let plain = PathBuf::from("/music/a b/c.flac");
+        assert_eq!(decode_path(&encode_path(&plain)), Some(plain));
+
+        #[cfg(unix)]
+        {
+            let first = non_utf8_path(b"/music/one-\xff\xfe.flac");
+            let second = non_utf8_path(b"/music/two-\xff\xfd.flac");
+            let first_encoded = encode_path(&first);
+            let second_encoded = encode_path(&second);
+
+            assert_ne!(first_encoded, second_encoded);
+            assert_eq!(decode_path(&first_encoded), Some(first));
+            assert_eq!(decode_path(&second_encoded), Some(second));
+        }
+    }
+
+    #[test]
+    fn cache_save_load_roundtrips_metadata_and_paths() {
+        let dir = TempDir::new("cache-roundtrip");
+        let cache_path = dir.path().join("library.tsv");
+        let track_path = PathBuf::from("/music/Track\tName\\With\nSpecial.flac");
+        let mut map = HashMap::new();
+        map.insert(
+            track_path.clone(),
+            CachedMeta {
+                size: 4242,
+                mtime_nanos: 1_234_567_890_123_456_789,
+                duration_ms: 98_765,
+                track_number: Some(7),
+                title: "Tab\there\\and\nnewline".to_string(),
+                artist: "Art\\ist".to_string(),
+                album: "Al\tbum".to_string(),
+            },
+        );
+        #[cfg(unix)]
+        {
+            let weird = non_utf8_path(b"/music/weird-\xff\xfe.flac");
+            let mut meta = sample_meta();
+            meta.title = "Weird".to_string();
+            map.insert(weird, meta);
+        }
+
+        save_cache_map_to(&cache_path, &map).expect("save cache");
+        let loaded = load_cache_map_from(&cache_path);
+
+        assert_eq!(loaded.len(), map.len());
+        let meta = loaded.get(&track_path).expect("track entry");
+        assert_eq!(meta.size, 4242);
+        assert_eq!(meta.mtime_nanos, 1_234_567_890_123_456_789);
+        assert_eq!(meta.duration_ms, 98_765);
+        assert_eq!(meta.track_number, Some(7));
+        assert_eq!(meta.title, "Tab\there\\and\nnewline");
+        assert_eq!(meta.artist, "Art\\ist");
+        assert_eq!(meta.album, "Al\tbum");
+
+        #[cfg(unix)]
+        assert!(loaded.contains_key(&non_utf8_path(b"/music/weird-\xff\xfe.flac")));
+    }
+
+    #[test]
+    fn cache_ignores_wrong_header() {
+        let dir = TempDir::new("cache-header");
+        let cache_path = dir.path().join("library.tsv");
+        fs::write(
+            &cache_path,
+            "#KOTO_CACHE_V1\n/fake/path\t1\t2\t3\t\tTitle\tArtist\tAlbum\n",
+        )
+        .expect("write cache");
+
+        assert!(load_cache_map_from(&cache_path).is_empty());
+    }
+
+    #[test]
+    fn prune_keeps_scanned_existing_and_foreign_entries() {
+        let dir = TempDir::new("prune");
+        let root = dir.path().to_path_buf();
+        let existing = root.join("existing.flac");
+        fs::write(&existing, b"x").expect("write existing file");
+        let scanned_only = root.join("scanned-only.flac");
+        let deleted = root.join("deleted.flac");
+        let foreign_missing = std::env::temp_dir()
+            .join("koto-foreign-root")
+            .join("missing.flac");
+
+        let mut cache = HashMap::new();
+        for path in [&existing, &scanned_only, &deleted, &foreign_missing] {
+            cache.insert(path.clone(), sample_meta());
+        }
+        let scanned: HashSet<PathBuf> = [scanned_only.clone()].into_iter().collect();
+        let roots = [root.clone()];
+
+        assert!(prune_cache(&mut cache, &scanned, &roots));
+        assert!(cache.contains_key(&existing));
+        assert!(cache.contains_key(&scanned_only));
+        assert!(!cache.contains_key(&deleted));
+        assert!(cache.contains_key(&foreign_missing));
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn playlist_with_bom_and_crlf_loads_tracks() {
+        let dir = TempDir::new("m3u-bom");
+        let track = dir.path().join("song.mp3");
+        fs::write(&track, b"not really audio").expect("write fake track");
+        let pl_path = dir.path().join("list.m3u");
+        let content = format!(
+            "\u{feff}#EXTM3U\r\n#EXTINF:12,Artist - Title\r\n{}\r\n",
+            track.to_str().expect("utf8 track path")
+        );
+        fs::write(&pl_path, content).expect("write playlist");
+
+        let mut tracks = Vec::new();
+        let mut path_to_id = HashMap::new();
+        let playlist = load_m3u_playlist(&pl_path, false, &mut tracks, &mut path_to_id)
+            .expect("playlist loads");
+
+        assert_eq!(playlist.track_ids.len(), 1);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].path, track);
+    }
+
+    #[test]
+    fn playlist_with_invalid_utf8_still_loads_ascii_entries() {
+        let dir = TempDir::new("m3u-lossy");
+        let track = dir.path().join("song.mp3");
+        fs::write(&track, b"not really audio").expect("write fake track");
+        let pl_path = dir.path().join("list.m3u");
+
+        let mut bytes = b"#EXTM3U\n#bad ".to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(track.to_str().expect("utf8 track path").as_bytes());
+        bytes.push(b'\n');
+        fs::write(&pl_path, bytes).expect("write playlist");
+
+        let mut tracks = Vec::new();
+        let mut path_to_id = HashMap::new();
+        let playlist = load_m3u_playlist(&pl_path, false, &mut tracks, &mut path_to_id)
+            .expect("playlist loads");
+
+        assert_eq!(playlist.track_ids.len(), 1);
+        assert_eq!(tracks.len(), 1);
+    }
+
+    #[test]
+    fn save_sanitizes_newlines_in_metadata_and_reloads() {
+        let dir = TempDir::new("m3u-save");
+        let track_path = dir.path().join("song.mp3");
+        fs::write(&track_path, b"not really audio").expect("write fake track");
+        let mut track = probe_track(0, track_path);
+        track.title = "My\nTitle".to_string();
+        track.artist = "Art\nist".to_string();
+
+        let pl_path = dir.path().join("saved.m3u");
+        let playlist = Playlist {
+            name: "saved".to_string(),
+            file_path: pl_path.clone(),
+            track_ids: vec![0],
+            editable: true,
+        };
+        save_playlist(&playlist, std::slice::from_ref(&track)).expect("save playlist");
+
+        let written = fs::read_to_string(&pl_path).expect("read playlist");
+        assert!(written.contains("#EXTINF:"));
+        assert!(written.contains("Art ist - My Title"));
+        assert!(!written.contains("My\nTitle"));
+        assert_eq!(written.lines().count(), 3);
+
+        let mut tracks = Vec::new();
+        let mut path_to_id = HashMap::new();
+        let reloaded = load_m3u_playlist(&pl_path, true, &mut tracks, &mut path_to_id)
+            .expect("playlist reloads");
+        assert_eq!(reloaded.track_ids.len(), 1);
+        assert_eq!(reloaded.track_ids[0], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_non_utf8_track_path_without_writing() {
+        let dir = TempDir::new("m3u-nonutf8");
+        let mut track = mock_track(0, "Bad Path", "", "");
+        track.path = non_utf8_path(b"/music/bad-\xff\xfe.flac");
+        let pl_path = dir.path().join("bad.m3u");
+        let original = b"#EXTM3U\n/original/path.mp3\n";
+        fs::write(&pl_path, original).expect("write original playlist");
+        let playlist = Playlist {
+            name: "bad".to_string(),
+            file_path: pl_path.clone(),
+            track_ids: vec![0],
+            editable: true,
+        };
+
+        let err = save_playlist(&playlist, std::slice::from_ref(&track)).unwrap_err();
+        assert!(err.contains("unsupported path"));
+        assert!(err.contains("Bad Path"));
+        assert_eq!(fs::read(&pl_path).expect("read playlist"), original.to_vec());
     }
 }
