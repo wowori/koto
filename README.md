@@ -82,6 +82,9 @@ shuffle = false
 repeat = "off"       # off | playlist | one
 visualizer = "bars"  # bars | wave | off
 cover = "color"      # color | mono | hidden
+# Cell width/height ratio for cover art; "auto" reads the terminal cell size.
+# Set a number (e.g. 0.42 for Iosevka, 0.5 for Fira Code) if auto detects nothing.
+cover_aspect = "auto"
 seek_step = 5
 volume_step = 5
 theme = "mono"       # mono | ansi | amber | nord | rose | <custom>

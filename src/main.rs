@@ -195,6 +195,7 @@ fn run_loop(
                         app.handle_key(key);
                     }
                     Event::Resize(_, _) => {
+                        app.cell_aspect = cover::resolve_cell_aspect(app.config.cover_aspect);
                         app.mark_dirty();
                     }
                     _ => {}

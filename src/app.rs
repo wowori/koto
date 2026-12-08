@@ -8,7 +8,7 @@ use ratatui::widgets::ListState;
 
 use crate::audio::{AudioEngine, SpectrumAnalyzer};
 use crate::config::{Action, AutoplayMode, Config, CoverMode, RuntimeSettings};
-use crate::cover::CoverCache;
+use crate::cover::{CoverCache, resolve_cell_aspect};
 use crate::library::{
     LibraryData, Playlist, Track, load_library, playlists_dir, sanitize_playlist_filename,
     save_playlist, search_tracks,
@@ -169,6 +169,8 @@ pub struct App {
     pub repeat: RepeatMode,
     pub visualizer_style: VisualizerStyle,
     pub cover_mode: CoverMode,
+    /// Terminal cell width/height ratio; keeps cover art square on any font.
+    pub cell_aspect: f32,
 
     pub modal: Option<Modal>,
     toast: Option<Toast>,
@@ -229,6 +231,7 @@ impl App {
         let repeat = RepeatMode::parse(&config.repeat);
         let visualizer_style = VisualizerStyle::parse(&config.visualizer);
         let cover_mode = config.cover_mode;
+        let cell_aspect = resolve_cell_aspect(config.cover_aspect);
         let theme = config.theme.clone();
 
         Self {
@@ -259,6 +262,7 @@ impl App {
             repeat,
             visualizer_style,
             cover_mode,
+            cell_aspect,
             modal: None,
             toast: None,
             should_quit: false,

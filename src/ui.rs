@@ -140,6 +140,7 @@ fn draw_now_playing(frame: &mut Frame, app: &mut App, area: Rect, show_cover: bo
             chunks[1].height,
             app.cover_mode,
             &app.theme,
+            app.cell_aspect,
         );
         frame.render_widget(
             Paragraph::new(cover_lines).style(Style::default().bg(Color::Reset)),
@@ -215,6 +216,7 @@ fn draw_now_playing_compact(frame: &mut Frame, app: &mut App, area: Rect) -> usi
             cols[0].height,
             app.cover_mode,
             &app.theme,
+            app.cell_aspect,
         );
         frame.render_widget(
             Paragraph::new(cover_lines).style(Style::default().bg(Color::Reset)),

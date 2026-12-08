@@ -215,6 +215,8 @@ pub struct Config {
     pub repeat: String,
     pub visualizer: String,
     pub cover_mode: CoverMode,
+    /// Cell width/height ratio override for cover art; `None` = detect from terminal.
+    pub cover_aspect: Option<f32>,
     pub seek_step: i64,
     pub volume_step: u8,
     pub theme: Theme,
@@ -231,6 +233,7 @@ impl Default for Config {
             repeat: "off".to_string(),
             visualizer: "bars".to_string(),
             cover_mode: CoverMode::Color,
+            cover_aspect: None,
             seek_step: 5,
             volume_step: 5,
             theme: Theme::mono(),
@@ -296,6 +299,10 @@ repeat = "off"
 visualizer = "bars"
 # color | mono | hidden
 cover = "color"
+# Character cell width/height ratio, so cover art stays square under narrow fonts.
+# "auto" reads the real cell size from the terminal (kitty, foot, wezterm);
+# set a number like 0.42 (Iosevka) when auto detects nothing.
+# cover_aspect = "auto"
 seek_step = 5
 volume_step = 5
 # Built-in: mono | ansi | amber | nord | rose (or file in ~/.config/koto/themes/)
@@ -408,6 +415,7 @@ pub fn load_config_from(path: &Path) -> Config {
                         cfg.cover_mode = mode;
                     }
                 }
+                "cover_aspect" | "cell_aspect" => cfg.cover_aspect = parse_cell_aspect(val),
                 "seek_step" => {
                     if let Ok(n) = val.parse::<i64>() {
                         cfg.seek_step = n.clamp(1, 60);
@@ -542,6 +550,17 @@ fn expand_tilde(raw: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(raw)
+}
+
+fn parse_cell_aspect(raw: &str) -> Option<f32> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    raw.parse::<f32>()
+        .ok()
+        .filter(|aspect| aspect.is_finite())
+        .map(|aspect| aspect.clamp(0.2, 1.0))
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -702,6 +721,22 @@ next = "l, right"
             cfg.keys
                 .matches(Action::Next, KeyEvent::from(KeyCode::Char('l')))
         );
+    }
+
+    #[test]
+    fn parses_cover_aspect_override() {
+        let tmp = std::env::temp_dir().join("koto_test_cover_aspect.toml");
+
+        fs::write(&tmp, "[general]\ncover_aspect = 0.42\n").unwrap();
+        assert_eq!(load_config_from(&tmp).cover_aspect, Some(0.42));
+
+        fs::write(&tmp, "[general]\ncover_aspect = 0.01\n").unwrap();
+        assert_eq!(load_config_from(&tmp).cover_aspect, Some(0.2));
+
+        fs::write(&tmp, "[general]\ncover_aspect = \"auto\"\n").unwrap();
+        assert_eq!(load_config_from(&tmp).cover_aspect, None);
+
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
