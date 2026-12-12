@@ -1131,6 +1131,10 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                     "New / Delete playlist",
                 ),
                 (
+                    k.primary(Action::DeleteTrack).to_string(),
+                    "Delete track file, with confirmation",
+                ),
+                (
                     format!(
                         "{} / {} / {}",
                         k.primary(Action::SaveQueue),
@@ -1213,6 +1217,55 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 })
                 .collect();
 
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::ConfirmDeleteTrack { track_id } => {
+            let (title, path) = app
+                .tracks
+                .get(*track_id)
+                .map(|t| {
+                    (
+                        t.title.as_str(),
+                        t.path.display().to_string(),
+                    )
+                })
+                .unwrap_or(("Track", String::new()));
+            let popup = centered_rect(56, 8, area);
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .title(Span::styled(
+                    " Delete track file ",
+                    Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.error))
+                .style(Style::default().bg(Color::Reset).fg(Color::Reset));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let lines = vec![
+                Line::from(Span::styled(
+                    format!("Delete \"{}\"?", truncate_width(title, 44)),
+                    Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate_width(&path, 52),
+                    Style::default().fg(theme.muted),
+                )),
+                Line::from(Span::styled(
+                    "This permanently deletes the file from disk.",
+                    Style::default().fg(theme.muted),
+                )),
+                Line::from(Span::styled(
+                    "Enter — delete │ Esc — cancel",
+                    Style::default().fg(theme.accent),
+                )),
+            ];
             frame.render_widget(Paragraph::new(lines), inner);
         }
         Modal::InputPrompt { purpose, buffer } => {
@@ -1384,6 +1437,12 @@ mod tests {
             app.search_query.clear();
 
             app.modal = Some(Modal::Help);
+            terminal
+                .draw(|f| {
+                    draw(f, &mut app);
+                })
+                .unwrap();
+            app.modal = Some(Modal::ConfirmDeleteTrack { track_id: 1 });
             terminal
                 .draw(|f| {
                     draw(f, &mut app);

@@ -31,6 +31,7 @@ pub enum Action {
     PlayPlaylist,
     NewPlaylist,
     DeletePlaylist,
+    DeleteTrack,
     SaveQueue,
     RemoveItem,
     ClearQueue,
@@ -179,6 +180,7 @@ const DEFAULT_KEYS: &[(Action, &str)] = &[
     (Action::PlayPlaylist, "P"),
     (Action::NewPlaylist, "N"),
     (Action::DeletePlaylist, "D"),
+    (Action::DeleteTrack, "D"),
     (Action::SaveQueue, "S"),
     (Action::RemoveItem, "d, del"),
     (Action::ClearQueue, "c"),
@@ -344,6 +346,7 @@ add_to_playlist = "p"
 play_playlist = "P"
 new_playlist = "N"
 delete_playlist = "D"
+delete_track = "D"
 save_queue = "S"
 remove_item = "d, del"
 clear_queue = "c"
@@ -596,6 +599,7 @@ fn parse_action(key: &str) -> Option<Action> {
         "play_playlist" => Action::PlayPlaylist,
         "new_playlist" => Action::NewPlaylist,
         "delete_playlist" => Action::DeletePlaylist,
+        "delete_track" => Action::DeleteTrack,
         "save_queue" => Action::SaveQueue,
         "remove_item" => Action::RemoveItem,
         "clear_queue" => Action::ClearQueue,

@@ -121,6 +121,9 @@ pub enum Modal {
         purpose: PromptPurpose,
         buffer: String,
     },
+    ConfirmDeleteTrack {
+        track_id: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -803,6 +806,12 @@ impl App {
             }
             return;
         }
+        if self.config.keys.matches(Action::DeleteTrack, key) {
+            if let Some(track_id) = self.selected_library_track() {
+                self.request_delete_track(track_id);
+            }
+            return;
+        }
 
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => move_list_selection(&mut self.library_state, len, 1),
@@ -851,6 +860,14 @@ impl App {
                     .map(|t| t.title.as_str())
                     .unwrap_or("Track");
                 self.notify(format!("Removed from queue: {title}"));
+            }
+            return;
+        }
+        if self.config.keys.matches(Action::DeleteTrack, key) {
+            if let Some(idx) = self.queue_state.selected()
+                && let Some(&track_id) = self.up_next.get(idx)
+            {
+                self.request_delete_track(track_id);
             }
             return;
         }
@@ -1003,6 +1020,12 @@ impl App {
                     self.remove_selected_track_from_playlist();
                     return;
                 }
+                if self.config.keys.matches(Action::DeleteTrack, key) {
+                    if let Some(track_id) = self.selected_playlist_track() {
+                        self.request_delete_track(track_id);
+                    }
+                    return;
+                }
 
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('h') => {
@@ -1141,6 +1164,13 @@ impl App {
                     }
                 }
             }
+            Modal::ConfirmDeleteTrack { track_id } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Enter => self.delete_track_file(track_id),
+                _ => {
+                    self.modal = Some(Modal::ConfirmDeleteTrack { track_id });
+                }
+            },
             Modal::InputPrompt { purpose, mut buffer } => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Backspace => {
@@ -1627,6 +1657,126 @@ impl App {
         self.notify("Removed from playlist");
     }
 
+    fn request_delete_track(&mut self, track_id: usize) {
+        if self.tracks.get(track_id).is_some() {
+            self.modal = Some(Modal::ConfirmDeleteTrack { track_id });
+        }
+    }
+
+    /// Permanently deletes the track's audio file from disk and removes every
+    /// reference to it. Track ids are `tracks` indices, so all ids after the
+    /// removed track shift down by one and every id space is remapped.
+    fn delete_track_file(&mut self, track_id: usize) {
+        let Some(track) = self.tracks.get(track_id).cloned() else {
+            return;
+        };
+        let title = track.title.clone();
+        if self.current_track == Some(track_id) {
+            self.stop_playback();
+        }
+        match fs::remove_file(&track.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                self.notify_error(format!("Failed to delete \"{title}\": {e}"));
+                return;
+            }
+        }
+
+        let remap = |id: usize| -> Option<usize> {
+            if id == track_id {
+                None
+            } else if id > track_id {
+                Some(id - 1)
+            } else {
+                Some(id)
+            }
+        };
+
+        let lib_selected_before = self.selected_library_track();
+        let search_selected_before = self.selected_search_track();
+        let pl_track_selected_before = self.selected_playlist_track();
+        let lib_pos_before = self.library_state.selected();
+        let search_pos_before = self.search_state.selected();
+        let pl_track_pos_before = self.playlist_tracks_state.selected();
+
+        self.tracks.remove(track_id);
+        // `id` must stay equal to the Vec index; load_library assigns it that way.
+        for track in &mut self.tracks[track_id..] {
+            track.id -= 1;
+        }
+        self.current_track = self.current_track.and_then(remap);
+        self.up_next = self.up_next.iter().filter_map(|&id| remap(id)).collect();
+        self.history = self.history.iter().filter_map(|&id| remap(id)).collect();
+        self.context_tracks = self
+            .context_tracks
+            .iter()
+            .filter_map(|&id| remap(id))
+            .collect();
+        self.context_pos = match self
+            .current_track
+            .and_then(|cur| self.context_tracks.iter().position(|&id| id == cur))
+        {
+            Some(pos) => pos,
+            None => self
+                .context_pos
+                .min(self.context_tracks.len().saturating_sub(1)),
+        };
+        self.rebuild_play_order(self.context_pos);
+
+        self.filtered_indices = self
+            .filtered_indices
+            .iter()
+            .filter_map(|&id| remap(id))
+            .collect();
+        self.library_state.select(selection_after_removal(
+            lib_pos_before,
+            lib_selected_before.and_then(remap),
+            &self.filtered_indices,
+        ));
+        self.search_state.select(selection_after_removal(
+            search_pos_before,
+            search_selected_before.and_then(remap),
+            &self.filtered_indices,
+        ));
+        self.sync_queue_selection();
+
+        for pl in &mut self.playlists {
+            pl.track_ids = pl.track_ids.iter().filter_map(|&id| remap(id)).collect();
+        }
+        let mut save_error: Option<String> = None;
+        for idx in 0..self.playlists.len() {
+            if self.playlists[idx].editable
+                && let Err(e) = save_playlist(&self.playlists[idx], &self.tracks)
+            {
+                save_error = Some(e);
+                break;
+            }
+        }
+        let pl_ids: Vec<usize> = self
+            .selected_playlist()
+            .map(|p| p.track_ids.clone())
+            .unwrap_or_default();
+        self.playlist_tracks_state.select(selection_after_removal(
+            pl_track_pos_before,
+            pl_track_selected_before.and_then(remap),
+            &pl_ids,
+        ));
+
+        if let Some(cur) = self.current_track
+            && let Some(path) = self.tracks.get(cur).map(|t| t.path.clone())
+        {
+            self.cover_cache.set_track(cur, &path);
+        }
+
+        match save_error {
+            Some(e) => {
+                self.notify_error(format!("Deleted \"{title}\" (playlist save failed: {e})"))
+            }
+            None => self.notify(format!("Deleted: {title}")),
+        }
+    }
+
     fn delete_selected_playlist(&mut self) {
         let Some(pl_idx) = self.playlist_list_state.selected() else {
             return;
@@ -1669,6 +1819,21 @@ fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// Selection for a list after one track was removed: keep pointing at the
+/// same (remapped) track, or clamp the old position onto its neighbour.
+fn selection_after_removal(
+    old_pos: Option<usize>,
+    selected_id_after: Option<usize>,
+    list: &[usize],
+) -> Option<usize> {
+    if list.is_empty() {
+        return None;
+    }
+    selected_id_after
+        .and_then(|id| list.iter().position(|&x| x == id))
+        .or_else(|| old_pos.map(|p| p.min(list.len() - 1)))
 }
 
 fn clamp_list_selection(state: &mut ListState, len: usize) {
@@ -1957,6 +2122,135 @@ mod tests {
         assert_eq!(app.playlists.len(), 1);
         assert_eq!(app.playlists[0].name, "Mix");
         assert_eq!(app.filtered_indices, vec![0]);
+    }
+
+    fn make_app_with_files(label: &str, count: usize) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "koto_delete_test_{}_{}",
+            std::process::id(),
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracks = (0..count)
+            .map(|i| {
+                let mut track = make_track(i, i);
+                track.path = dir.join(format!("track_{i}.mp3"));
+                std::fs::write(&track.path, b"x").unwrap();
+                track
+            })
+            .collect();
+        let app = App::new(
+            LibraryData {
+                tracks,
+                playlists: Vec::new(),
+                root_label: dir.display().to_string(),
+            },
+            None,
+            Config::default(),
+            Vec::new(),
+        );
+        (app, dir)
+    }
+
+    #[test]
+    fn delete_track_asks_for_confirmation_and_cancel_keeps_file() {
+        let (mut app, dir) = make_app_with_files("cancel", 3);
+        app.library_state.select(Some(1));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ConfirmDeleteTrack { track_id: 1 })
+        ));
+
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.tracks.len(), 3);
+        assert!(dir.join("track_1.mp3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_track_file_removes_file_and_remaps_all_state() {
+        let (mut app, dir) = make_app_with_files("remap", 5);
+        app.play_with_context(3, vec![0, 1, 2, 3, 4], 3);
+        app.up_next = std::collections::VecDeque::from(vec![4, 2, 0]);
+        app.history = vec![0, 4];
+        app.playlists = vec![Playlist {
+            name: "Mix".into(),
+            file_path: dir.join("mix.m3u8"),
+            track_ids: vec![0, 1, 4, 1],
+            editable: true,
+        }];
+        app.playlist_list_state.select(Some(0));
+        app.playlist_tracks_state.select(Some(2));
+        app.library_state.select(Some(1));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+
+        assert!(!dir.join("track_1.mp3").exists());
+        assert!(dir.join("track_0.mp3").exists());
+        assert!(dir.join("track_2.mp3").exists());
+        assert!(dir.join("track_3.mp3").exists());
+        assert!(dir.join("track_4.mp3").exists());
+
+        assert_eq!(app.tracks.len(), 4);
+        for (idx, track) in app.tracks.iter().enumerate() {
+            assert_eq!(track.id, idx);
+        }
+        assert_eq!(app.current_track, Some(2));
+        assert_eq!(app.up_next, std::collections::VecDeque::from(vec![3, 1, 0]));
+        assert_eq!(app.history, vec![0, 3]);
+        assert_eq!(app.context_tracks, vec![0, 1, 2, 3]);
+        assert_eq!(app.context_pos, 2);
+        assert_eq!(
+            app.context_tracks[app.play_order[app.play_order_pos]],
+            app.current_track.unwrap()
+        );
+        assert_eq!(app.filtered_indices, vec![0, 1, 2, 3]);
+        assert_eq!(app.library_state.selected(), Some(1));
+        assert_eq!(app.playlists[0].track_ids, vec![0, 3]);
+        assert_eq!(app.playlist_tracks_state.selected(), Some(1));
+
+        let saved = std::fs::read_to_string(dir.join("mix.m3u8")).unwrap();
+        assert!(!saved.contains("track_1.mp3"));
+        assert!(saved.contains("track_4.mp3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_current_track_stops_playback() {
+        let (mut app, dir) = make_app_with_files("current", 3);
+        app.play_with_context(1, vec![0, 1, 2], 1);
+        app.library_state.select(Some(1));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(app.current_track, None);
+        assert_eq!(app.tracks.len(), 2);
+        assert!(!dir.join("track_1.mp3").exists());
+        assert_eq!(app.context_tracks, vec![0, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_track_failure_keeps_track_in_library() {
+        let (mut app, dir) = make_app_with_files("failure", 2);
+        let blocked = dir.join("blocked_dir");
+        std::fs::create_dir_all(&blocked).unwrap();
+        app.tracks[0].path = blocked.clone();
+        app.library_state.select(Some(0));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(app.tracks.len(), 2);
+        assert!(blocked.is_dir());
+        assert!(matches!(app.active_toast(), Some((_, true))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

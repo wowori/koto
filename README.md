@@ -21,6 +21,7 @@ A fast, borderless terminal music player written in Rust. Designed for large loc
 - **Queue & playlists**:
   - `a` appends any track (from Library, Search, or Playlists) to the queue; `i` inserts it up next.
   - Standard `.m3u` / `.m3u8` playlist support (`~/.config/koto/playlists/`), plus creating (`N`), deleting (`D`), playing whole playlists (`P`), and saving queues (`S`).
+  - Delete track files from disk right in the player (`D` in Library / Queue / Playlist tracks, with a confirmation dialog); the track disappears from the library, queue, history, and playlists.
 - **Instant search (`/`)**: multi-term substring + fuzzy matching across title, artist, album, and filename. Press `Enter` inside search to play immediately, or `Ctrl+a` to queue without interrupting playback.
 - **Shuffle & repeat**: whole-list Fisher–Yates shuffle (`s`) with no repeats until the list finishes, and repeat modes (`r`: `Off` → `Playlist` → `One`).
 - **Wide format support**: MP3, FLAC, M4A (AAC/ALAC), OGG Vorbis, WAV, AIFF, CAF, MKA via `rodio` + `symphonia`.
@@ -120,6 +121,7 @@ add_to_playlist = "p"
 play_playlist = "P"
 new_playlist = "N"
 delete_playlist = "D"
+delete_track = "D"
 save_queue = "S"
 remove_item = "d, del"
 clear_queue = "c"
@@ -147,6 +149,7 @@ quit = "q"
 | `1` / `2` / `3` or `Tab` | Library / Queue / Playlists |
 | `p` / `P` | Add track to playlist / Play whole playlist |
 | `N` / `D` | New / Delete playlist |
+| `D` (Library / Queue / Playlist tracks) | Delete track file from disk (asks for confirmation) |
 | `S` / `c` / `d` | Save queue / Clear queue / Remove item |
 | `J` / `K` | Move track down / up in queue |
 | `R` | Rescan music library |
